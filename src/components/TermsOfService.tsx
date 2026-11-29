@@ -91,11 +91,12 @@ export default function TermsOfService({ onBack }: TermsOfServiceProps) {
           boxShadow: '0 8px 32px 0 rgba(0, 0, 0, 0.37)',
         }}>
           <p style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '12px', marginBottom: '24px' }}>
-            Last Updated: June 18, 2026
+            Last Updated: November 29, 2026
           </p>
 
           <Section title="1. ACCEPTANCE OF TERMS">
             By accessing, creating an account, or authenticating via KBS Identity ("the Service" or "the Auth Portal"), you agree to be bound by these Terms of Service ("Terms"). If you do not agree, do not use the Service. KBS Identity is an open-source project licensed under the MIT License.
+            <p>HiFiGemini uses YouTube API Services. By using HiFiGemini, you agree to be bound by the <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a>. The <a href="https://hifigemini.kbs-cloud.com/terms">HiFiGemini Terms of Service</a> also apply.</p>
           </Section>
 
           <Section title="2. DESCRIPTION OF SERVICE">
