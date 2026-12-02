@@ -429,7 +429,28 @@ function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function renderConsentPage(res, { email, clientId, redirectUri }) {
+function stateQuery(state) {
+  return typeof state === 'string' && state ? '&state=' + encodeURIComponent(state) : '';
+}
+
+function callbackUrl(uri, fields, state) {
+  const url = new URL(uri);
+  if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Invalid callback protocol');
+  for (const [key, value] of Object.entries(fields)) url.searchParams.set(key, value);
+  if (typeof state === 'string' && state) url.searchParams.set('state', state);
+  return url.toString();
+}
+
+const googleFlows = new Map();
+const flowTtl = 10 * 60 * 1000;
+const flowCookieOptions = { httpOnly: true, sameSite: 'lax', path: '/api/auth/callback/google' };
+setInterval(() => {
+  for (const [key, flow] of googleFlows) {
+    if (flow.expires <= Date.now()) googleFlows.delete(key);
+  }
+}, 60000).unref();
+
+function renderConsentPage(res, { email, clientId, redirectUri, state }) {
   const origin = originOf(redirectUri) || redirectUri;
   res.status(200).send(`<!doctype html>
 <html><head><meta charset="utf-8"><title>Confirm sign-in - kbs-cloud</title>
@@ -455,6 +476,7 @@ function renderConsentPage(res, { email, clientId, redirectUri }) {
     <div class="actions">
       <a class="cancel" href="/">Cancel</a>
       <form method="POST" action="/api/auth/authorize/confirm" style="flex:1;margin:0;">
+        <input type="hidden" name="state" value="${escapeHtml(typeof state === 'string' ? state : '')}">
         <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
         <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">
         <button type="submit" style="width:100%;">Continue</button>
@@ -466,7 +488,7 @@ function renderConsentPage(res, { email, clientId, redirectUri }) {
 
 // 1. Authorize Endpoint (Standard SSO Entrypoint)
 app.get('/api/auth/authorize', (req, res) => {
-  const { client_id, redirect_uri, prompt } = req.query;
+  const { client_id, redirect_uri, prompt, state: clientState } = req.query;
 
   if (!client_id || !redirect_uri) {
     return res.status(400).send('Missing client_id or redirect_uri parameters.');
@@ -475,11 +497,11 @@ app.get('/api/auth/authorize', (req, res) => {
   getSSOSessionUser(req, res, (err, user) => {
     if (err || !user) {
       if (prompt === 'none') {
-        const separator = redirect_uri.includes('?') ? '&' : '?';
-        return res.redirect(`${redirect_uri}${separator}error=login_required`);
+
+        return res.redirect(callbackUrl(redirect_uri, { error: 'login_required' }, clientState));
       }
       // Not logged in. Redirect to SSO Portal Login screen with redirect context
-      const loginUrl = `/?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}`;
+      const loginUrl = `/?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`;
       return res.redirect(loginUrl);
     }
 
@@ -496,19 +518,19 @@ app.get('/api/auth/authorize', (req, res) => {
         }
         if (extraScopes.length > 0 && !tokensOk) {
           if (prompt === 'none') {
-            const separator = redirect_uri.includes('?') ? '&' : '?';
-            return res.redirect(`${redirect_uri}${separator}error=consent_required`);
+
+            return res.redirect(callbackUrl(redirect_uri, { error: 'consent_required' }, clientState));
           }
-          return res.redirect(`/api/auth/google?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}`);
+          return res.redirect(`/api/auth/google?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`);
         }
 
         isTrustedRedirect(client_id, redirect_uri, (trusted) => {
           if (!trusted) {
             if (prompt === 'none') {
-              const separator = redirect_uri.includes('?') ? '&' : '?';
-              return res.redirect(`${redirect_uri}${separator}error=consent_required`);
+
+              return res.redirect(callbackUrl(redirect_uri, { error: 'consent_required' }, clientState));
             }
-            return renderConsentPage(res, { email: user.email, clientId: client_id, redirectUri: redirect_uri });
+            return renderConsentPage(res, { email: user.email, clientId: client_id, redirectUri: redirect_uri, state: clientState });
           }
           // Already logged in and this is a registered destination for this app!
           // Generate authorization code and redirect back instantly.
@@ -516,8 +538,8 @@ app.get('/api/auth/authorize', (req, res) => {
             if (codeErr) {
               return res.status(500).send('Internal database error creating login code.');
             }
-            const separator = redirect_uri.includes('?') ? '&' : '?';
-            res.redirect(`${redirect_uri}${separator}code=${code}`);
+
+            res.redirect(callbackUrl(redirect_uri, { code }, clientState));
           });
         });
       });
@@ -528,13 +550,13 @@ app.get('/api/auth/authorize', (req, res) => {
 // Confirms an untrusted (unregistered) redirect_uri that the user has
 // explicitly agreed to on the consent page above, and issues the code.
 app.post('/api/auth/authorize/confirm', (req, res) => {
-  const { client_id, redirect_uri } = req.body || {};
+  const { client_id, redirect_uri, state: clientState } = req.body || {};
   if (!client_id || !redirect_uri) {
     return res.status(400).send('Missing client_id or redirect_uri parameters.');
   }
   getSSOSessionUser(req, res, (err, user) => {
     if (err || !user) {
-      return res.redirect(`/?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}`);
+      return res.redirect(`/?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`);
     }
     const sessionId = req.cookies['sso_session_id'];
     if (sessionId) {
@@ -544,8 +566,8 @@ app.post('/api/auth/authorize/confirm', (req, res) => {
       if (codeErr) {
         return res.status(500).send('Internal database error creating login code.');
       }
-      const separator = redirect_uri.includes('?') ? '&' : '?';
-      res.redirect(`${redirect_uri}${separator}code=${code}`);
+
+      res.redirect(callbackUrl(redirect_uri, { code }, clientState));
     });
   });
 });
@@ -618,7 +640,7 @@ app.post('/api/auth/token', (req, res) => {
 
 // 3. Central Login
 app.post('/api/auth/login', (req, res) => {
-  const { email, password, client_id, redirect_uri } = req.body;
+  const { email, password, client_id, redirect_uri, state: clientState } = req.body;
 
   if (!email || !password) {
     return res.status(400).json({ error: 'Please enter email and password.' });
@@ -677,7 +699,7 @@ app.post('/api/auth/login', (req, res) => {
                 return res.status(500).json({ error: 'Failed to verify Google authorization status.' });
               }
               if (extraScopes.length > 0 && !tokensOk) {
-                responseData.consentUrl = `/api/auth/authorize?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}`;
+                responseData.consentUrl = `/api/auth/authorize?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`;
                 return res.status(200).json(responseData);
               }
               isTrustedRedirect(client_id, redirect_uri, (trusted) => {
@@ -687,15 +709,15 @@ app.post('/api/auth/login', (req, res) => {
                   // than being handed a code to redirect to silently. The
                   // freshly-set session cookie makes this a GET back through
                   // /api/auth/authorize, which renders the same consent page.
-                  responseData.consentUrl = `/api/auth/authorize?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}`;
+                  responseData.consentUrl = `/api/auth/authorize?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`;
                   return res.status(200).json(responseData);
                 }
                 createAuthCode(user.email, client_id, redirect_uri, (codeErr, code) => {
                   if (codeErr) {
                     return res.status(500).json({ error: 'Failed to create login redirect code.' });
                   }
-                  const separator = redirect_uri.includes('?') ? '&' : '?';
-                  responseData.redirectUri = `${redirect_uri}${separator}code=${code}`;
+
+                  responseData.redirectUri = callbackUrl(redirect_uri, { code }, clientState);
                   res.status(200).json(responseData);
                 });
               });
@@ -963,11 +985,15 @@ app.all('/api/auth/logout', (req, res) => {
 
 // 7. Google OAuth Login redirection (supports client flow)
 app.get('/api/auth/google', (req, res) => {
-  const { client_id, redirect_uri } = req.query;
+  const { client_id, redirect_uri, state: clientState } = req.query;
 
-  // Preserve redirect context inside the state param
-  const stateObj = { client_id, redirect_uri };
-  const stateStr = Buffer.from(JSON.stringify(stateObj)).toString('base64');
+  const stateStr = crypto.randomBytes(32).toString('hex');
+  const binding = crypto.randomBytes(32).toString('hex');
+  googleFlows.set(stateStr, { client_id, redirect_uri, clientState, binding, expires: Date.now() + flowTtl });
+  res.cookie('kbs_google_' + stateStr, binding, {
+    ...flowCookieOptions, maxAge: flowTtl,
+    secure: req.secure || req.get('x-forwarded-proto') === 'https' || process.env.NODE_ENV === 'production'
+  });
 
   getAppGoogleScopes(client_id, (extraScopes) => {
     const scope = Array.from(new Set([
@@ -995,26 +1021,21 @@ app.get('/api/auth/google', (req, res) => {
 app.get('/api/auth/callback/google', async (req, res) => {
   const { code, state, error } = req.query;
 
-  if (error) {
-    console.error('Google OAuth Callback error parameter:', error);
-    return res.redirect(`/?error=${encodeURIComponent(error)}`);
+  const flow = typeof state === 'string' && googleFlows.get(state);
+  if (!flow || flow.expires <= Date.now() || req.cookies['kbs_google_' + state] !== flow.binding) {
+    return res.status(400).send('Sign-in expired. Start again from your app.');
   }
-
-  if (!code) {
-    console.error('Google OAuth Callback missing code parameter');
-    return res.redirect('/?error=missing_code');
+  googleFlows.delete(state);
+  res.clearCookie('kbs_google_' + state, flowCookieOptions);
+  const { client_id, redirect_uri, clientState } = flow;
+  function finishError(reason) {
+    if (!client_id || !redirect_uri) return res.redirect('/?error=' + encodeURIComponent(reason));
+    isTrustedRedirect(client_id, redirect_uri, trusted => {
+      if (trusted) return res.redirect(callbackUrl(redirect_uri, { error: reason }, clientState));
+      return res.redirect('/?error=' + encodeURIComponent(reason));
+    });
   }
-
-  let stateObj = {};
-  try {
-    if (state) {
-      stateObj = JSON.parse(Buffer.from(state, 'base64').toString('utf8'));
-    }
-  } catch (err) {
-    console.error('Failed to parse state parameter:', err);
-  }
-
-  const { client_id, redirect_uri } = stateObj;
+  if (error || !code) return finishError(typeof error === 'string' ? error : 'missing_code');
 
   try {
     const client = getGoogleClient(req);
@@ -1056,12 +1077,12 @@ app.get('/api/auth/callback/google', async (req, res) => {
 
                   isTrustedRedirect(client_id, redirect_uri, (trusted) => {
                     if (!trusted) {
-                      return renderConsentPage(res, { email: finalUserEmail, clientId: client_id, redirectUri: redirect_uri });
+                      return renderConsentPage(res, { email: finalUserEmail, clientId: client_id, redirectUri: redirect_uri, state: clientState });
                     }
                     createAuthCode(finalUserEmail, client_id, redirect_uri, (codeErr, authCode) => {
                       if (codeErr) return res.status(500).send('Auth code creation failed.');
-                      const separator = redirect_uri.includes('?') ? '&' : '?';
-                      res.redirect(`${redirect_uri}${separator}code=${authCode}`);
+
+                      res.redirect(callbackUrl(redirect_uri, { code: authCode }, clientState));
                     });
                   });
                 } else {
@@ -1093,7 +1114,7 @@ app.get('/api/auth/callback/google', async (req, res) => {
     });
   } catch (error) {
     console.error('Google OAuth Error:', error);
-    res.redirect('/?error=oauth_failed');
+    finishError('oauth_failed');
   }
 });
 
@@ -1182,16 +1203,20 @@ app.post('/api/auth/google/disconnect', (req, res) => {
         return res.status(500).json({ error: 'Database error.' });
       }
 
-      if (row) {
-        const tokenToRevoke = row.refresh_token || row.access_token;
-        if (tokenToRevoke) {
+      let revokeConfirmed = false;
+      const token = row && (row.refresh_token || row.access_token);
+      if (token) {
+        for (let attempt = 0; attempt < 2; attempt++) {
           try {
-            await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(tokenToRevoke)}`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+            const response = await fetch('https://oauth2.googleapis.com/revoke', {
+              method: 'POST', body: new URLSearchParams({ token }),
+              redirect: 'error', signal: AbortSignal.timeout(4000)
             });
-          } catch (revokeErr) {
-            console.warn('Best-effort Google token revoke failed:', revokeErr.message);
+            revokeConfirmed = response.status === 200;
+            await response.body?.cancel();
+            if (response.status < 500) break;
+          } catch {
+            // A transport failure leaves the provider outcome unknown.
           }
         }
       }
@@ -1204,7 +1229,7 @@ app.post('/api/auth/google/disconnect', (req, res) => {
             console.error('Failed to delete google_tokens on disconnect:', delErr);
             return res.status(500).json({ error: 'Failed to disconnect Google tokens.' });
           }
-          res.status(200).json({ success: true });
+          res.status(200).json({ success: true, revokeConfirmed });
         }
       );
     }

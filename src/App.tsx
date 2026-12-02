@@ -24,6 +24,8 @@ export default function App() {
 
   // Parse URL search parameters
   const params = new URLSearchParams(window.location.search);
+  const state = params.get('state') || '';
+  const stateQuery = state ? '&state=' + encodeURIComponent(state) : '';
   const clientId = params.get('client_id') || '';
   const redirectUri = params.get('redirect_uri') || '';
 
@@ -65,7 +67,7 @@ export default function App() {
         // If we have an active session and client_id/redirect_uri are present,
         // trigger the authorize endpoint to auto-redirect the user back with an auth code
         if (clientId && redirectUri) {
-          window.location.href = `/api/auth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}`;
+          window.location.href = `/api/auth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}${stateQuery}`;
         }
       }
     } catch (err) {
@@ -83,7 +85,7 @@ export default function App() {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, client_id: clientId, redirect_uri: redirectUri })
+        body: JSON.stringify({ email, password, client_id: clientId, redirect_uri: redirectUri, state })
       });
 
       const data = await res.json();
@@ -151,7 +153,7 @@ export default function App() {
 
   const handleGoogleLogin = () => {
     // Redirect to backend google auth route, passing client_id/redirect_uri context
-    window.location.href = `/api/auth/google?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}`;
+    window.location.href = `/api/auth/google?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}${stateQuery}`;
   };
 
   const handleUpdatePassword = async (e: React.FormEvent) => {
