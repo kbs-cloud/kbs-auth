@@ -96,8 +96,8 @@ export default function PrivacyPolicy({ onBack }: PrivacyPolicyProps) {
 
           <Section title="1. OVERVIEW">
             This Privacy Policy explains how KBS Identity ("the Service") collects, uses, hashes, and protects user authentication profiles.
-            <p>HiFiGemini uses YouTube API Services. When you connect Google to HiFiGemini through KBS Cloud, KBS Identity stores OAuth tokens for the permissions you grant. HiFiGemini uses authorized channel and playlist data to display your library and can send selected track titles to Google Gemini to generate a station. Its embedded YouTube player loads content from YouTube. See the <a href="https://policies.google.com/privacy">Google Privacy Policy</a>.</p>
-            <p>See the <a href="https://hifigemini.kbs-cloud.com/privacy">HiFiGemini Privacy Policy</a> for details about storage, cookies, sharing and privacy contacts. You can <a href="https://hifigemini.kbs-cloud.com/settings/taste">delete HiFiGemini session data</a> and separately <a href="https://security.google.com/settings/security/permissions">revoke KBS Cloud access in your Google Account</a>.</p>
+            <p>Dial & Drift uses YouTube API Services. When you connect Google to Dial & Drift through KBS Cloud, KBS Identity stores OAuth tokens for the permissions you grant. Dial & Drift uses authorized channel and playlist data to display your library and can send selected track titles to Google Gemini to generate a station. Its embedded YouTube player loads content from YouTube. See the <a href="https://policies.google.com/privacy">Google Privacy Policy</a>.</p>
+            <p>See the <a href="https://dialanddrift.stream/privacy">Dial & Drift Privacy Policy</a> for details about storage, cookies, sharing and privacy contacts. You can <a href="https://dialanddrift.stream/settings/taste">delete Dial & Drift session data</a> and separately <a href="https://security.google.com/settings/security/permissions">revoke KBS Cloud access in your Google Account</a>.</p>
           </Section>
 
           <Section title="2. INFORMATION WE COLLECT">
