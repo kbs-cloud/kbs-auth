@@ -156,6 +156,60 @@ function initializeTables() {
         PRIMARY KEY (email, client_id)
       )
     `);
+
+    // Multi-account browser session jar
+    db.run(`
+      CREATE TABLE IF NOT EXISTS browser_sessions (
+        id TEXT PRIMARY KEY,
+        active_email TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        expires_at DATETIME
+      )
+    `);
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS browser_session_accounts (
+        browser_session_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        signed_in INTEGER NOT NULL DEFAULT 1,
+        added_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        last_used_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (browser_session_id, email),
+        FOREIGN KEY(browser_session_id) REFERENCES browser_sessions(id) ON DELETE CASCADE,
+        FOREIGN KEY(email) REFERENCES users(email) ON DELETE CASCADE
+      )
+    `);
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS browser_session_clients (
+        browser_session_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        PRIMARY KEY (browser_session_id, email, client_id),
+        FOREIGN KEY(browser_session_id) REFERENCES browser_sessions(id) ON DELETE CASCADE
+      )
+    `);
+
+    // Non-destructive migration from legacy single-account sessions
+    const nowIso = new Date().toISOString();
+    db.run(
+      `INSERT OR IGNORE INTO browser_sessions (id, active_email, expires_at)
+       SELECT id, email, expires_at FROM sessions WHERE expires_at > ?`,
+      [nowIso]
+    );
+    db.run(
+      `INSERT OR IGNORE INTO browser_session_accounts (browser_session_id, email, signed_in)
+       SELECT id, email, 1 FROM sessions WHERE expires_at > ?`,
+      [nowIso]
+    );
+    db.run(
+      `INSERT OR IGNORE INTO browser_session_clients (browser_session_id, email, client_id)
+       SELECT sc.sso_session_id, s.email, sc.client_id
+       FROM session_clients sc
+       JOIN sessions s ON sc.sso_session_id = s.id
+       WHERE s.expires_at > ?`,
+      [nowIso]
+    );
   });
 }
 
@@ -163,6 +217,7 @@ function initializeTables() {
 setInterval(() => {
   const now = new Date().toISOString();
   db.run('DELETE FROM sessions WHERE expires_at < ?', [now]);
+  db.run('DELETE FROM browser_sessions WHERE expires_at < ?', [now]);
   db.run('DELETE FROM auth_codes WHERE expires_at < ?', [now]);
 }, 5 * 60 * 1000); // Every 5 minutes
 
@@ -190,10 +245,17 @@ app.use(cors({
       'https://starswarm.kbs-cloud.com', 'http://starswarm.kbs-cloud.com',
       'https://tickerclash.kbs-cloud.com', 'http://tickerclash.kbs-cloud.com',
       'https://ticker-clash.kbs-cloud.com', 'http://ticker-clash.kbs-cloud.com',
-      'https://hifigemini.kbs-cloud.com', 'http://hifigemini.kbs-cloud.com',
+      'https://dialanddrift.stream',
+      'https://mysudoku.org',
+      'https://printcloud.win',
       'http://127.0.0.1:13015', 'http://localhost:13015'
     ];
-    if (allowed.indexOf(origin) !== -1 || origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')) {
+    if (
+      allowed.indexOf(origin) !== -1 ||
+      origin.startsWith('http://localhost') ||
+      origin.startsWith('http://127.0.0.1') ||
+      /^https?:\/\/([a-z0-9-]+\.)?kbs-cloud\.com(:\d+)?$/i.test(origin)
+    ) {
       return callback(null, true);
     }
     callback(null, true);
@@ -227,18 +289,10 @@ const getGoogleClient = (req) => {
 };
 
 /**
- * Validates the SSO session, and renews it while it is being used.
- *
- * Every authenticated path in this service goes through here, which is exactly
- * why the renewal belongs here: a session is "in use" whenever something asked
- * about it, and no route has to remember to say so.
- *
- * Renewing only past the halfway point keeps this to one write per half-term
- * rather than one per request. `res` is optional so a caller with nothing to
- * write back — there are none today, but the shape invites one — still reads
- * correctly; the row is extended either way, only the cookie is skipped.
+ * Reads the multi-account browser session jar and slides its expiry while in use.
+ * Returns { id, activeEmail, accounts } or null if no valid browser session exists.
  */
-function getSSOSessionUser(req, res, callback) {
+function getBrowserSession(req, res, callback) {
   if (typeof res === 'function') {
     callback = res;
     res = null;
@@ -250,27 +304,156 @@ function getSSOSessionUser(req, res, callback) {
   }
   const now = Date.now();
   db.get(
-    `SELECT u.email, u.display_name, u.is_google_linked, (u.password_hash IS NOT NULL) AS has_password,
-            s.expires_at
-     FROM sessions s
-     JOIN users u ON s.email = u.email
-     WHERE s.id = ? AND s.expires_at > ?`,
+    'SELECT id, active_email, expires_at FROM browser_sessions WHERE id = ? AND expires_at > ?',
     [sessionId, new Date(now).toISOString()],
-    (err, row) => {
-      if (err || !row) {
+    (err, sessRow) => {
+      if (err || !sessRow) {
         return callback(null, null);
       }
 
-      const expiresAt = new Date(row.expires_at).getTime();
+      const expiresAt = new Date(sessRow.expires_at).getTime();
       if (Number.isFinite(expiresAt) && now >= expiresAt - SSO_SESSION_TTL_MS / 2) {
         const renewed = new Date(now + SSO_SESSION_TTL_MS).toISOString();
-        db.run('UPDATE sessions SET expires_at = ? WHERE id = ?', [renewed, sessionId]);
+        db.run('UPDATE browser_sessions SET expires_at = ? WHERE id = ?', [renewed, sessionId]);
         if (res) {
           setSSOSessionCookie(req, res, sessionId);
         }
       }
 
-      callback(null, row);
+      db.all(
+        `SELECT u.email, u.display_name, u.is_google_linked,
+                (u.password_hash IS NOT NULL) AS has_password,
+                bsa.signed_in, bsa.added_at, bsa.last_used_at
+         FROM browser_session_accounts bsa
+         JOIN users u ON bsa.email = u.email
+         WHERE bsa.browser_session_id = ?
+         ORDER BY bsa.signed_in DESC, bsa.last_used_at DESC`,
+        [sessionId],
+        (accErr, rows) => {
+          if (accErr) {
+            return callback(accErr, null);
+          }
+          const accounts = (rows || []).map((r) => ({
+            email: r.email,
+            display_name: r.display_name || null,
+            displayName: r.display_name || null,
+            is_google_linked: r.is_google_linked,
+            isGoogleLinked: r.is_google_linked === 1,
+            has_password: r.has_password,
+            hasPassword: r.has_password === 1,
+            signedIn: r.signed_in === 1,
+            addedAt: r.added_at,
+            lastUsedAt: r.last_used_at
+          }));
+          callback(null, {
+            id: sessRow.id,
+            activeEmail: sessRow.active_email || null,
+            accounts
+          });
+        }
+      );
+    }
+  );
+}
+
+/**
+ * Picks the currently active signed-in account from the browser session jar.
+ */
+function getActiveSignedInAccount(session) {
+  if (!session || !Array.isArray(session.accounts)) return null;
+  if (session.activeEmail) {
+    const active = session.accounts.find((a) => a.email === session.activeEmail && a.signedIn);
+    if (active) return active;
+  }
+  return session.accounts.find((a) => a.signedIn) || null;
+}
+
+/**
+ * Validates the SSO session, and renews it while it is being used.
+ * Returns the active signed-in user (compatible with legacy callers).
+ */
+function getSSOSessionUser(req, res, callback) {
+  if (typeof res === 'function') {
+    callback = res;
+    res = null;
+  }
+
+  getBrowserSession(req, res, (err, session) => {
+    if (err || !session) {
+      return callback(err || null, null);
+    }
+    const active = getActiveSignedInAccount(session);
+    if (!active) {
+      return callback(null, null);
+    }
+    callback(null, {
+      ...active,
+      browserSessionId: session.id,
+      accounts: session.accounts
+    });
+  });
+}
+
+/**
+ * Adds or updates an account inside the current browser session jar (without
+ * removing other accounts) and marks it as the active account.
+ */
+function upsertBrowserSessionAccount(req, res, email, callback) {
+  const normalizedEmail = email.trim().toLowerCase();
+  const existingId = req.cookies['sso_session_id'];
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + SSO_SESSION_TTL_MS).toISOString();
+
+  const attachToSession = (sessionId, isNew) => {
+    const finishUpsert = () => {
+      db.run(
+        `INSERT INTO browser_session_accounts (browser_session_id, email, signed_in, added_at, last_used_at)
+         VALUES (?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT(browser_session_id, email) DO UPDATE SET
+           signed_in = 1,
+           last_used_at = CURRENT_TIMESTAMP`,
+        [sessionId, normalizedEmail],
+        (accErr) => {
+          if (accErr) return callback(accErr);
+          setSSOSessionCookie(req, res, sessionId);
+          callback(null, sessionId);
+        }
+      );
+    };
+
+    if (isNew) {
+      db.run(
+        'INSERT INTO browser_sessions (id, active_email, expires_at) VALUES (?, ?, ?)',
+        [sessionId, normalizedEmail, expiresAt],
+        (sessErr) => {
+          if (sessErr) return callback(sessErr);
+          finishUpsert();
+        }
+      );
+    } else {
+      db.run(
+        'UPDATE browser_sessions SET active_email = ?, expires_at = ? WHERE id = ?',
+        [normalizedEmail, expiresAt, sessionId],
+        (updErr) => {
+          if (updErr) return callback(updErr);
+          finishUpsert();
+        }
+      );
+    }
+  };
+
+  if (!existingId) {
+    return attachToSession(crypto.randomBytes(32).toString('hex'), true);
+  }
+
+  db.get(
+    'SELECT id FROM browser_sessions WHERE id = ? AND expires_at > ?',
+    [existingId, nowIso],
+    (err, row) => {
+      if (err || !row) {
+        return attachToSession(crypto.randomBytes(32).toString('hex'), true);
+      }
+      attachToSession(row.id, false);
     }
   );
 }
@@ -477,6 +660,7 @@ function renderConsentPage(res, { email, clientId, redirectUri, state }) {
       <a class="cancel" href="/">Cancel</a>
       <form method="POST" action="/api/auth/authorize/confirm" style="flex:1;margin:0;">
         <input type="hidden" name="state" value="${escapeHtml(typeof state === 'string' ? state : '')}">
+        <input type="hidden" name="email" value="${escapeHtml(email)}">
         <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
         <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">
         <button type="submit" style="width:100%;">Continue</button>
@@ -486,63 +670,173 @@ function renderConsentPage(res, { email, clientId, redirectUri, state }) {
 </body></html>`);
 }
 
+function portalRedirectUrl(baseMode, { clientId, redirectUri, state, loginHint, currentEmail }) {
+  const qs = new URLSearchParams();
+  if (baseMode) qs.set('mode', baseMode);
+  if (clientId) qs.set('client_id', clientId);
+  if (redirectUri) qs.set('redirect_uri', redirectUri);
+  if (typeof state === 'string' && state) qs.set('state', state);
+  if (loginHint) qs.set('login_hint', loginHint);
+  if (currentEmail) qs.set('current_email', currentEmail);
+  const str = qs.toString();
+  return str ? `/?${str}` : '/';
+}
+
+function issueAuthCodeFlow(req, res, { sessionId, email, clientId, redirectUri, state, prompt, jsonResponse, baseJson }) {
+  if (sessionId && clientId) {
+    db.run(
+      'INSERT OR IGNORE INTO browser_session_clients (browser_session_id, email, client_id) VALUES (?, ?, ?)',
+      [sessionId, email, clientId]
+    );
+  }
+
+  getAppGoogleScopes(clientId, (extraScopes) => {
+    hasValidGoogleTokens(email, clientId, extraScopes, (tokenErr, tokensOk) => {
+      if (tokenErr) {
+        return jsonResponse
+          ? res.status(500).json({ error: 'Failed to verify Google authorization status.' })
+          : res.status(500).send('Internal database error checking Google authorization.');
+      }
+      if (extraScopes.length > 0 && !tokensOk) {
+        if (prompt === 'none') {
+          return res.redirect(callbackUrl(redirectUri, { error: 'consent_required' }, state));
+        }
+        if (jsonResponse) {
+          return res.status(200).json({
+            ...baseJson,
+            consentUrl: `/api/auth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&login_hint=${encodeURIComponent(email)}${stateQuery(state)}`
+          });
+        }
+        return res.redirect(`/api/auth/google?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&login_hint=${encodeURIComponent(email)}${stateQuery(state)}`);
+      }
+
+      isTrustedRedirect(clientId, redirectUri, (trusted) => {
+        if (!trusted) {
+          if (prompt === 'none') {
+            return res.redirect(callbackUrl(redirectUri, { error: 'consent_required' }, state));
+          }
+          if (jsonResponse) {
+            return res.status(200).json({
+              ...baseJson,
+              consentUrl: `/api/auth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&login_hint=${encodeURIComponent(email)}${stateQuery(state)}`
+            });
+          }
+          return renderConsentPage(res, { email, clientId, redirectUri, state });
+        }
+
+        createAuthCode(email, clientId, redirectUri, (codeErr, code) => {
+          if (codeErr) {
+            return jsonResponse
+              ? res.status(500).json({ error: 'Failed to create login redirect code.' })
+              : res.status(500).send('Internal database error creating login code.');
+          }
+          const finalUri = callbackUrl(redirectUri, { code }, state);
+          if (jsonResponse) {
+            return res.status(200).json({ ...baseJson, redirectUri: finalUri });
+          }
+          return res.redirect(finalUri);
+        });
+      });
+    });
+  });
+}
+
 // 1. Authorize Endpoint (Standard SSO Entrypoint)
 app.get('/api/auth/authorize', (req, res) => {
-  const { client_id, redirect_uri, prompt, state: clientState } = req.query;
+  const { client_id, redirect_uri, prompt, state: clientState, login_hint, current_email } = req.query;
 
   if (!client_id || !redirect_uri) {
     return res.status(400).send('Missing client_id or redirect_uri parameters.');
   }
 
-  getSSOSessionUser(req, res, (err, user) => {
-    if (err || !user) {
-      if (prompt === 'none') {
+  if (prompt === 'login') {
+    return res.redirect(portalRedirectUrl('add', {
+      clientId: client_id,
+      redirectUri: redirect_uri,
+      state: clientState,
+      loginHint: login_hint
+    }));
+  }
 
+  getBrowserSession(req, res, (err, session) => {
+    if (err || !session) {
+      if (prompt === 'none') {
         return res.redirect(callbackUrl(redirect_uri, { error: 'login_required' }, clientState));
       }
-      // Not logged in. Redirect to SSO Portal Login screen with redirect context
-      const loginUrl = `/?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`;
-      return res.redirect(loginUrl);
+      return res.redirect(portalRedirectUrl('', {
+        clientId: client_id,
+        redirectUri: redirect_uri,
+        state: clientState,
+        loginHint: login_hint
+      }));
     }
 
-    // Register active client for this SSO session
-    const sessionId = req.cookies['sso_session_id'];
-    if (sessionId) {
-      db.run('INSERT OR IGNORE INTO session_clients (sso_session_id, client_id) VALUES (?, ?)', [sessionId, client_id]);
+    if (prompt === 'select_account') {
+      if (session.accounts.length === 0) {
+        return res.redirect(portalRedirectUrl('', {
+          clientId: client_id,
+          redirectUri: redirect_uri,
+          state: clientState,
+          loginHint: login_hint
+        }));
+      }
+      return res.redirect(portalRedirectUrl('choose', {
+        clientId: client_id,
+        redirectUri: redirect_uri,
+        state: clientState,
+        currentEmail: current_email
+      }));
     }
 
-    getAppGoogleScopes(client_id, (extraScopes) => {
-      hasValidGoogleTokens(user.email, client_id, extraScopes, (tokenErr, tokensOk) => {
-        if (tokenErr) {
-          return res.status(500).send('Internal database error checking Google authorization.');
-        }
-        if (extraScopes.length > 0 && !tokensOk) {
-          if (prompt === 'none') {
-
-            return res.redirect(callbackUrl(redirect_uri, { error: 'consent_required' }, clientState));
-          }
-          return res.redirect(`/api/auth/google?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`);
-        }
-
-        isTrustedRedirect(client_id, redirect_uri, (trusted) => {
-          if (!trusted) {
-            if (prompt === 'none') {
-
-              return res.redirect(callbackUrl(redirect_uri, { error: 'consent_required' }, clientState));
-            }
-            return renderConsentPage(res, { email: user.email, clientId: client_id, redirectUri: redirect_uri, state: clientState });
-          }
-          // Already logged in and this is a registered destination for this app!
-          // Generate authorization code and redirect back instantly.
-          createAuthCode(user.email, client_id, redirect_uri, (codeErr, code) => {
-            if (codeErr) {
-              return res.status(500).send('Internal database error creating login code.');
-            }
-
-            res.redirect(callbackUrl(redirect_uri, { code }, clientState));
-          });
+    if (login_hint && typeof login_hint === 'string') {
+      const targetEmail = login_hint.trim().toLowerCase();
+      const hinted = session.accounts.find((a) => a.email === targetEmail);
+      if (hinted && hinted.signedIn) {
+        db.run('UPDATE browser_sessions SET active_email = ? WHERE id = ?', [hinted.email, session.id]);
+        db.run('UPDATE browser_session_accounts SET last_used_at = CURRENT_TIMESTAMP WHERE browser_session_id = ? AND email = ?', [session.id, hinted.email]);
+        return issueAuthCodeFlow(req, res, {
+          sessionId: session.id,
+          email: hinted.email,
+          clientId: client_id,
+          redirectUri: redirect_uri,
+          state: clientState,
+          prompt,
+          jsonResponse: false
         });
-      });
+      }
+      if (prompt === 'none') {
+        return res.redirect(callbackUrl(redirect_uri, { error: 'login_required' }, clientState));
+      }
+      return res.redirect(portalRedirectUrl('add', {
+        clientId: client_id,
+        redirectUri: redirect_uri,
+        state: clientState,
+        loginHint: targetEmail
+      }));
+    }
+
+    const activeUser = getActiveSignedInAccount(session);
+    if (!activeUser) {
+      if (prompt === 'none') {
+        return res.redirect(callbackUrl(redirect_uri, { error: 'login_required' }, clientState));
+      }
+      const mode = session.accounts.length > 0 ? 'choose' : '';
+      return res.redirect(portalRedirectUrl(mode, {
+        clientId: client_id,
+        redirectUri: redirect_uri,
+        state: clientState,
+        currentEmail: current_email
+      }));
+    }
+
+    return issueAuthCodeFlow(req, res, {
+      sessionId: session.id,
+      email: activeUser.email,
+      clientId: client_id,
+      redirectUri: redirect_uri,
+      state: clientState,
+      prompt,
+      jsonResponse: false
     });
   });
 });
@@ -550,25 +844,94 @@ app.get('/api/auth/authorize', (req, res) => {
 // Confirms an untrusted (unregistered) redirect_uri that the user has
 // explicitly agreed to on the consent page above, and issues the code.
 app.post('/api/auth/authorize/confirm', (req, res) => {
-  const { client_id, redirect_uri, state: clientState } = req.body || {};
+  const { client_id, redirect_uri, state: clientState, email: requestedEmail } = req.body || {};
   if (!client_id || !redirect_uri) {
     return res.status(400).send('Missing client_id or redirect_uri parameters.');
   }
-  getSSOSessionUser(req, res, (err, user) => {
-    if (err || !user) {
-      return res.redirect(`/?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`);
+  getBrowserSession(req, res, (err, session) => {
+    const activeUser = getActiveSignedInAccount(session);
+    let targetEmail = activeUser ? activeUser.email : null;
+    if (requestedEmail && session) {
+      const match = session.accounts.find((a) => a.email === String(requestedEmail).trim().toLowerCase() && a.signedIn);
+      if (match) targetEmail = match.email;
     }
-    const sessionId = req.cookies['sso_session_id'];
-    if (sessionId) {
-      db.run('INSERT OR IGNORE INTO session_clients (sso_session_id, client_id) VALUES (?, ?)', [sessionId, client_id]);
+    if (err || !session || !targetEmail) {
+      return res.redirect(portalRedirectUrl('', {
+        clientId: client_id,
+        redirectUri: redirect_uri,
+        state: clientState
+      }));
     }
-    createAuthCode(user.email, client_id, redirect_uri, (codeErr, code) => {
+    db.run(
+      'INSERT OR IGNORE INTO browser_session_clients (browser_session_id, email, client_id) VALUES (?, ?, ?)',
+      [session.id, targetEmail, client_id]
+    );
+    createAuthCode(targetEmail, client_id, redirect_uri, (codeErr, code) => {
       if (codeErr) {
         return res.status(500).send('Internal database error creating login code.');
       }
 
       res.redirect(callbackUrl(redirect_uri, { code }, clientState));
     });
+  });
+});
+
+// 1.5 Select an already-signed-in account from the browser session jar
+app.post('/api/auth/select-account', (req, res) => {
+  const { email, client_id, redirect_uri, state: clientState } = req.body || {};
+  if (!email) {
+    return res.status(400).json({ error: 'Missing email.' });
+  }
+  const normalizedEmail = String(email).trim().toLowerCase();
+
+  getBrowserSession(req, res, (err, session) => {
+    if (err || !session) {
+      return res.status(401).json({ error: 'No active browser session.' });
+    }
+    const account = session.accounts.find((a) => a.email === normalizedEmail);
+    if (!account) {
+      return res.status(404).json({ error: 'Account not found in this browser session.' });
+    }
+    if (!account.signedIn) {
+      return res.status(401).json({ error: 'Account is signed out. Please enter your password or sign in with Google.' });
+    }
+
+    db.run('UPDATE browser_sessions SET active_email = ? WHERE id = ?', [normalizedEmail, session.id]);
+    db.run('UPDATE browser_session_accounts SET last_used_at = CURRENT_TIMESTAMP WHERE browser_session_id = ? AND email = ?', [session.id, normalizedEmail]);
+
+    const updatedAccounts = session.accounts.map((a) => ({
+      email: a.email,
+      displayName: a.displayName,
+      isGoogleLinked: a.isGoogleLinked,
+      hasPassword: a.hasPassword,
+      signedIn: a.signedIn
+    }));
+
+    const baseJson = {
+      success: true,
+      activeEmail: normalizedEmail,
+      user: {
+        email: account.email,
+        displayName: account.displayName,
+        isGoogleLinked: account.isGoogleLinked,
+        hasPassword: account.hasPassword
+      },
+      accounts: updatedAccounts
+    };
+
+    if (client_id && redirect_uri) {
+      return issueAuthCodeFlow(req, res, {
+        sessionId: session.id,
+        email: normalizedEmail,
+        clientId: client_id,
+        redirectUri: redirect_uri,
+        state: clientState,
+        jsonResponse: true,
+        baseJson
+      });
+    }
+
+    res.status(200).json(baseJson);
   });
 });
 
@@ -664,70 +1027,36 @@ app.post('/api/auth/login', (req, res) => {
       return res.status(400).json({ error: 'Incorrect password.' });
     }
 
-    // Initialize SSO master session
-    const sessionId = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + SSO_SESSION_TTL_MS).toISOString();
-
-    db.run(
-      'INSERT INTO sessions (id, email, expires_at) VALUES (?, ?, ?)',
-      [sessionId, normalizedEmail, expiresAt],
-      (sessionErr) => {
-        if (sessionErr) {
-          return res.status(500).json({ error: 'Failed to create active session.' });
-        }
-
-        // Set HttpOnly Cookie scoped for SSO domain
-        setSSOSessionCookie(req, res, sessionId);
-
-        const responseData = {
-          success: true,
-          user: {
-            email: user.email,
-            displayName: user.display_name || null,
-            isGoogleLinked: user.is_google_linked === 1,
-            hasPassword: !!user.password_hash
-          }
-        };
-
-        // If authorization parameters exist, generate redirect URI with code
-        if (client_id && redirect_uri) {
-          db.run('INSERT OR IGNORE INTO session_clients (sso_session_id, client_id) VALUES (?, ?)', [sessionId, client_id]);
-
-          getAppGoogleScopes(client_id, (extraScopes) => {
-            hasValidGoogleTokens(user.email, client_id, extraScopes, (tokenErr, tokensOk) => {
-              if (tokenErr) {
-                return res.status(500).json({ error: 'Failed to verify Google authorization status.' });
-              }
-              if (extraScopes.length > 0 && !tokensOk) {
-                responseData.consentUrl = `/api/auth/authorize?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`;
-                return res.status(200).json(responseData);
-              }
-              isTrustedRedirect(client_id, redirect_uri, (trusted) => {
-                if (!trusted) {
-                  // Unregistered destination -- the SPA must navigate to a
-                  // full-page consent screen (naming the destination) rather
-                  // than being handed a code to redirect to silently. The
-                  // freshly-set session cookie makes this a GET back through
-                  // /api/auth/authorize, which renders the same consent page.
-                  responseData.consentUrl = `/api/auth/authorize?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}${stateQuery(clientState)}`;
-                  return res.status(200).json(responseData);
-                }
-                createAuthCode(user.email, client_id, redirect_uri, (codeErr, code) => {
-                  if (codeErr) {
-                    return res.status(500).json({ error: 'Failed to create login redirect code.' });
-                  }
-
-                  responseData.redirectUri = callbackUrl(redirect_uri, { code }, clientState);
-                  res.status(200).json(responseData);
-                });
-              });
-            });
-          });
-        } else {
-          res.status(200).json(responseData);
-        }
+    // Add account to multi-account browser session jar (without removing others)
+    upsertBrowserSessionAccount(req, res, normalizedEmail, (sessionErr, sessionId) => {
+      if (sessionErr) {
+        return res.status(500).json({ error: 'Failed to create active session.' });
       }
-    );
+
+      const responseData = {
+        success: true,
+        user: {
+          email: user.email,
+          displayName: user.display_name || null,
+          isGoogleLinked: user.is_google_linked === 1,
+          hasPassword: !!user.password_hash
+        }
+      };
+
+      if (client_id && redirect_uri) {
+        return issueAuthCodeFlow(req, res, {
+          sessionId,
+          email: user.email,
+          clientId: client_id,
+          redirectUri: redirect_uri,
+          state: clientState,
+          jsonResponse: true,
+          baseJson: responseData
+        });
+      }
+
+      res.status(200).json(responseData);
+    });
   });
 });
 
@@ -781,7 +1110,27 @@ app.post('/api/auth/register', (req, res) => {
   });
 });
 
-// 5. Get current SSO User Details
+// 5. Get all accounts in the current browser session jar
+app.get('/api/auth/accounts', (req, res) => {
+  getBrowserSession(req, res, (err, session) => {
+    if (err || !session) {
+      return res.status(200).json({ activeEmail: null, accounts: [] });
+    }
+    const active = getActiveSignedInAccount(session);
+    res.status(200).json({
+      activeEmail: active ? active.email : null,
+      accounts: session.accounts.map((a) => ({
+        email: a.email,
+        displayName: a.displayName,
+        isGoogleLinked: a.isGoogleLinked,
+        hasPassword: a.hasPassword,
+        signedIn: a.signedIn
+      }))
+    });
+  });
+});
+
+// 5.0 Get current SSO User Details
 app.get('/api/auth/me', (req, res) => {
   getSSOSessionUser(req, res, (err, user) => {
     if (err || !user) {
@@ -794,7 +1143,14 @@ app.get('/api/auth/me', (req, res) => {
         displayName: user.display_name,
         isGoogleLinked: user.is_google_linked === 1,
         hasPassword: user.has_password === 1
-      }
+      },
+      accounts: (user.accounts || []).map((a) => ({
+        email: a.email,
+        displayName: a.displayName,
+        isGoogleLinked: a.isGoogleLinked,
+        hasPassword: a.hasPassword,
+        signedIn: a.signedIn
+      }))
     });
   });
 });
@@ -874,8 +1230,12 @@ function getAppLogoutUrl(clientId) {
     'starswarm': 2,
     'tickerclash': 3,
     'alchemist': 4,
+    'alchemists-crucible': 4,
     'gridlock-neon': 5,
-    'wyrdmarch': 9
+    'retrosweeper': 6,
+    'sudoku-neon': 7,
+    'wyrdmarch': 9,
+    'spell-forger': 11
   };
 
   const offset = clientConfigMap[clientId];
@@ -894,14 +1254,159 @@ app.get('/api/auth/certs', (req, res) => {
   res.status(200).json({ keys: [{ kid: 'sso-key-1', pem: publicKeyPem }] });
 });
 
-// 6. Central Logout
+async function sendBackchannelLogoutForClients(email, clientIds) {
+  if (!clientIds || clientIds.length === 0 || !privateKeyPem) return;
+  const uniqueClients = Array.from(new Set(clientIds));
+  await Promise.all(uniqueClients.map(async (clientId) => {
+    const logoutUrl = getAppLogoutUrl(clientId);
+    if (!logoutUrl) return;
+    try {
+      const logoutTokenPayload = {
+        iss: 'kbs-auth',
+        sub: email,
+        aud: clientId,
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 5 * 60,
+        events: {
+          'http://schemas.openid.net/event/backchannel-logout': {}
+        }
+      };
+      const logoutToken = jwt.sign(logoutTokenPayload, privateKeyPem, { algorithm: 'RS256', keyid: 'sso-key-1' });
+      console.log(`Sending asymmetric back-channel logout for ${email} to ${clientId} at ${logoutUrl}`);
+      const response = await fetch(logoutUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ logout_token: logoutToken })
+      });
+      if (!response.ok) {
+        console.warn(`Back-channel logout for ${clientId} returned status ${response.status}`);
+      }
+    } catch (postErr) {
+      console.error(`Error sending back-channel logout to ${clientId}:`, postErr.message);
+    }
+  }));
+}
+
+function serializeAccountsResponse(session, activeEmailOverride) {
+  const accounts = (session?.accounts || []).map((a) => ({
+    email: a.email,
+    displayName: a.displayName,
+    isGoogleLinked: a.isGoogleLinked,
+    hasPassword: a.hasPassword,
+    signedIn: a.signedIn
+  }));
+  const active = accounts.find((a) => a.email === activeEmailOverride && a.signedIn)
+    || accounts.find((a) => a.signedIn)
+    || null;
+  return {
+    activeEmail: active ? active.email : null,
+    accounts
+  };
+}
+
+// 6.1 Sign out a single account from the browser jar (keeps it remembered in the chooser)
+app.post('/api/auth/signout-account', (req, res) => {
+  const { email } = req.body || {};
+  if (!email) {
+    return res.status(400).json({ error: 'Missing email.' });
+  }
+  const targetEmail = String(email).trim().toLowerCase();
+
+  getBrowserSession(req, res, (err, session) => {
+    if (err || !session) {
+      return res.status(401).json({ error: 'No active browser session.' });
+    }
+    const targetAcc = session.accounts.find((a) => a.email === targetEmail);
+    if (!targetAcc) {
+      return res.status(404).json({ error: 'Account not found in browser session.' });
+    }
+
+    db.all(
+      'SELECT client_id FROM browser_session_clients WHERE browser_session_id = ? AND email = ?',
+      [session.id, targetEmail],
+      async (cErr, clientRows) => {
+        const clientIds = (clientRows || []).map((r) => r.client_id);
+        await sendBackchannelLogoutForClients(targetEmail, clientIds);
+
+        db.run('DELETE FROM browser_session_clients WHERE browser_session_id = ? AND email = ?', [session.id, targetEmail]);
+        db.run(
+          'UPDATE browser_session_accounts SET signed_in = 0 WHERE browser_session_id = ? AND email = ?',
+          [session.id, targetEmail],
+          () => {
+            targetAcc.signedIn = false;
+            const nextActive = session.accounts.find((a) => a.signedIn && a.email !== targetEmail);
+            const nextEmail = nextActive ? nextActive.email : null;
+            db.run('UPDATE browser_sessions SET active_email = ? WHERE id = ?', [nextEmail, session.id], () => {
+              res.status(200).json({
+                success: true,
+                ...serializeAccountsResponse(session, nextEmail)
+              });
+            });
+          }
+        );
+      }
+    );
+  });
+});
+
+// 6.2 Remove/forget an account completely from the browser jar
+app.post('/api/auth/remove-account', (req, res) => {
+  const { email } = req.body || {};
+  if (!email) {
+    return res.status(400).json({ error: 'Missing email.' });
+  }
+  const targetEmail = String(email).trim().toLowerCase();
+
+  getBrowserSession(req, res, (err, session) => {
+    if (err || !session) {
+      return res.status(401).json({ error: 'No active browser session.' });
+    }
+    const targetAcc = session.accounts.find((a) => a.email === targetEmail);
+    if (!targetAcc) {
+      return res.status(404).json({ error: 'Account not found in browser session.' });
+    }
+
+    db.all(
+      'SELECT client_id FROM browser_session_clients WHERE browser_session_id = ? AND email = ?',
+      [session.id, targetEmail],
+      async (cErr, clientRows) => {
+        if (targetAcc.signedIn) {
+          const clientIds = (clientRows || []).map((r) => r.client_id);
+          await sendBackchannelLogoutForClients(targetEmail, clientIds);
+        }
+        db.run('DELETE FROM browser_session_clients WHERE browser_session_id = ? AND email = ?', [session.id, targetEmail]);
+        db.run(
+          'DELETE FROM browser_session_accounts WHERE browser_session_id = ? AND email = ?',
+          [session.id, targetEmail],
+          () => {
+            session.accounts = session.accounts.filter((a) => a.email !== targetEmail);
+            const nextActive = session.accounts.find((a) => a.signedIn);
+            const nextEmail = nextActive ? nextActive.email : null;
+            db.run('UPDATE browser_sessions SET active_email = ? WHERE id = ?', [nextEmail, session.id], () => {
+              res.status(200).json({
+                success: true,
+                ...serializeAccountsResponse(session, nextEmail)
+              });
+            });
+          }
+        );
+      }
+    );
+  });
+});
+
+// 6. Central Logout (all accounts by default, or single account if email is provided)
 app.all('/api/auth/logout', (req, res) => {
   const sessionId = req.cookies['sso_session_id'];
+  const requestedEmail = (req.query.email || req.body?.email || '').trim().toLowerCase();
+  const forget = req.query.forget === '1' || req.body?.forget === true;
 
-  const finishLogout = () => {
-    res.clearCookie('sso_session_id', ssoCookieOptions(req));
+  const finishLogout = (clearCookieFlag) => {
+    if (clearCookieFlag) {
+      res.clearCookie('sso_session_id', ssoCookieOptions(req));
+    }
 
-    const redirectUri = req.query.redirect_uri || req.body.redirect_uri;
+    const redirectUri = req.query.redirect_uri || req.body?.redirect_uri;
     if (redirectUri) {
       return res.redirect(redirectUri);
     }
@@ -909,83 +1414,70 @@ app.all('/api/auth/logout', (req, res) => {
   };
 
   if (!sessionId) {
-    return finishLogout();
+    return finishLogout(true);
   }
 
-  db.get('SELECT email FROM sessions WHERE id = ?', [sessionId], (err, sessionRow) => {
-    if (err || !sessionRow) {
+  getBrowserSession(req, null, (err, session) => {
+    if (err || !session) {
       db.run('DELETE FROM sessions WHERE id = ?', [sessionId]);
-      return finishLogout();
+      db.run('DELETE FROM browser_sessions WHERE id = ?', [sessionId]);
+      return finishLogout(true);
     }
 
-    const email = sessionRow.email;
-
-    db.all('SELECT client_id FROM session_clients WHERE sso_session_id = ?', [sessionId], async (clientsErr, clientRows) => {
-      if (clientsErr || !clientRows || clientRows.length === 0) {
-        db.run('DELETE FROM sessions WHERE id = ?', [sessionId]);
-        return finishLogout();
-      }
-
-      // Dispatch back-channel logout requests to all active clients
-      const logoutPromises = clientRows.map(row => {
-        return new Promise(async (resolve) => {
-          const logoutUrl = getAppLogoutUrl(row.client_id);
-          if (!logoutUrl) {
-            console.error(`Failed to resolve logout URL for client ${row.client_id}`);
-            return resolve();
-          }
-
-          if (!privateKeyPem) {
-            console.error('RSA private key not initialized; cannot sign logout token.');
-            return resolve();
-          }
-
-          try {
-            // Generate signed JWT logout token
-            const logoutTokenPayload = {
-              iss: 'kbs-auth',
-              sub: email,
-              aud: row.client_id,
-              iat: Math.floor(Date.now() / 1000),
-              exp: Math.floor(Date.now() / 1000) + 5 * 60, // 5 minutes validity
-              events: {
-                'http://schemas.openid.net/event/backchannel-logout': {}
-              }
-            };
-
-            const logoutToken = jwt.sign(logoutTokenPayload, privateKeyPem, { algorithm: 'RS256', keyid: 'sso-key-1' });
-
-            console.log(`Sending asymmetric back-channel logout to ${row.client_id} at ${logoutUrl}`);
-            const response = await fetch(logoutUrl, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({ logout_token: logoutToken })
-            });
-
-            if (!response.ok) {
-              console.warn(`Back-channel logout for ${row.client_id} returned status ${response.status}`);
+    if (requestedEmail) {
+      db.all(
+        'SELECT client_id FROM browser_session_clients WHERE browser_session_id = ? AND email = ?',
+        [sessionId, requestedEmail],
+        async (cErr, clientRows) => {
+          await sendBackchannelLogoutForClients(requestedEmail, (clientRows || []).map((r) => r.client_id));
+          db.run('DELETE FROM browser_session_clients WHERE browser_session_id = ? AND email = ?', [sessionId, requestedEmail]);
+          db.run(
+            'UPDATE browser_session_accounts SET signed_in = 0 WHERE browser_session_id = ? AND email = ?',
+            [sessionId, requestedEmail],
+            () => {
+              const nextActive = session.accounts.find((a) => a.signedIn && a.email !== requestedEmail);
+              db.run('UPDATE browser_sessions SET active_email = ? WHERE id = ?', [nextActive ? nextActive.email : null, sessionId], () => {
+                finishLogout(false);
+              });
             }
-          } catch (postErr) {
-            console.error(`Error sending back-channel logout to ${row.client_id}:`, postErr.message);
-          }
-          resolve();
-        });
-      });
+          );
+        }
+      );
+      return;
+    }
 
-      await Promise.all(logoutPromises);
+    db.all(
+      'SELECT email, client_id FROM browser_session_clients WHERE browser_session_id = ?',
+      [sessionId],
+      async (clientsErr, clientRows) => {
+        const byEmail = new Map();
+        for (const row of clientRows || []) {
+          if (!byEmail.has(row.email)) byEmail.set(row.email, []);
+          byEmail.get(row.email).push(row.client_id);
+        }
+        await Promise.all(
+          Array.from(byEmail.entries()).map(([email, cids]) => sendBackchannelLogoutForClients(email, cids))
+        );
 
-      db.run('DELETE FROM sessions WHERE id = ?', [sessionId], () => {
-        finishLogout();
-      });
-    });
+        db.run('DELETE FROM sessions WHERE id = ?', [sessionId]);
+        db.run('DELETE FROM browser_session_clients WHERE browser_session_id = ?', [sessionId]);
+        if (forget) {
+          db.run('DELETE FROM browser_sessions WHERE id = ?', [sessionId], () => finishLogout(true));
+        } else {
+          db.run('UPDATE browser_session_accounts SET signed_in = 0 WHERE browser_session_id = ?', [sessionId], () => {
+            db.run('UPDATE browser_sessions SET active_email = NULL WHERE id = ?', [sessionId], () => {
+              finishLogout(false);
+            });
+          });
+        }
+      }
+    );
   });
 });
 
 // 7. Google OAuth Login redirection (supports client flow)
 app.get('/api/auth/google', (req, res) => {
-  const { client_id, redirect_uri, state: clientState } = req.query;
+  const { client_id, redirect_uri, state: clientState, mode, login_hint } = req.query;
 
   const stateStr = crypto.randomBytes(32).toString('hex');
   const binding = crypto.randomBytes(32).toString('hex');
@@ -1009,6 +1501,11 @@ app.get('/api/auth/google', (req, res) => {
     if (extraScopes.length > 0) {
       authUrlOptions.include_granted_scopes = true;
       authUrlOptions.prompt = 'consent';
+    } else if (mode === 'add') {
+      authUrlOptions.prompt = 'select_account';
+    }
+    if (login_hint && typeof login_hint === 'string') {
+      authUrlOptions.login_hint = login_hint.trim();
     }
 
     const client = getGoogleClient(req);
@@ -1052,46 +1549,32 @@ app.get('/api/auth/callback/google', async (req, res) => {
 
     db.get('SELECT * FROM users WHERE email = ?', [email], (err, user) => {
       const handleSessionCreation = (finalUserEmail, finalDisplayName) => {
-        const sessionId = crypto.randomBytes(32).toString('hex');
-        const expiresAt = new Date(Date.now() + SSO_SESSION_TTL_MS).toISOString();
-
-        db.run(
-          'INSERT INTO sessions (id, email, expires_at) VALUES (?, ?, ?)',
-          [sessionId, finalUserEmail, expiresAt],
-          (sessErr) => {
-            if (sessErr) {
-              return res.status(500).send('Session creation failed.');
-            }
-
-            setSSOSessionCookie(req, res, sessionId);
-
-            getAppGoogleScopes(client_id, (extraScopes) => {
-              saveAppGoogleTokens(finalUserEmail, client_id, tokens, extraScopes, (tokenSaveErr) => {
-                if (tokenSaveErr) {
-                  console.error('Failed to persist Google OAuth tokens:', tokenSaveErr);
-                  return res.status(500).send('Failed to save Google authorization tokens.');
-                }
-
-                if (client_id && redirect_uri) {
-                  db.run('INSERT OR IGNORE INTO session_clients (sso_session_id, client_id) VALUES (?, ?)', [sessionId, client_id]);
-
-                  isTrustedRedirect(client_id, redirect_uri, (trusted) => {
-                    if (!trusted) {
-                      return renderConsentPage(res, { email: finalUserEmail, clientId: client_id, redirectUri: redirect_uri, state: clientState });
-                    }
-                    createAuthCode(finalUserEmail, client_id, redirect_uri, (codeErr, authCode) => {
-                      if (codeErr) return res.status(500).send('Auth code creation failed.');
-
-                      res.redirect(callbackUrl(redirect_uri, { code: authCode }, clientState));
-                    });
-                  });
-                } else {
-                  res.redirect('/');
-                }
-              });
-            });
+        upsertBrowserSessionAccount(req, res, finalUserEmail, (sessErr, sessionId) => {
+          if (sessErr) {
+            return res.status(500).send('Session creation failed.');
           }
-        );
+
+          getAppGoogleScopes(client_id, (extraScopes) => {
+            saveAppGoogleTokens(finalUserEmail, client_id, tokens, extraScopes, (tokenSaveErr) => {
+              if (tokenSaveErr) {
+                console.error('Failed to persist Google OAuth tokens:', tokenSaveErr);
+                return res.status(500).send('Failed to save Google authorization tokens.');
+              }
+
+              if (client_id && redirect_uri) {
+                return issueAuthCodeFlow(req, res, {
+                  sessionId,
+                  email: finalUserEmail,
+                  clientId: client_id,
+                  redirectUri: redirect_uri,
+                  state: clientState,
+                  jsonResponse: false
+                });
+              }
+              res.redirect('/');
+            });
+          });
+        });
       };
 
       if (user) {
@@ -1382,3 +1865,4 @@ if (process.env.FRONTEND_PORT && String(process.env.FRONTEND_PORT) !== String(PO
     console.log(`KBS-Auth static frontend server running on port ${process.env.FRONTEND_PORT}`);
   });
 }
+
