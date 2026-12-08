@@ -520,11 +520,24 @@ function normalizeScopeForCompare(scope) {
   return scope;
 }
 
+const CLIENT_ID_ALIASES = {
+  'alchemist': 'alchemists-crucible',
+  'craft-realm': 'thera',
+  'printcloud': 'printroom',
+  'sudoku': 'sudoku-neon',
+  'baseball': 'baseball-stats',
+  'ticker-clash': 'tickerclash'
+};
+
+function resolveHubAppId(clientId) {
+  return CLIENT_ID_ALIASES[clientId] || clientId;
+}
+
 function getAppGoogleScopes(clientId, callback) {
   if (!clientId || !hubDb) {
     return callback([]);
   }
-  hubDb.get('SELECT google_scopes FROM apps WHERE id = ?', [clientId], (err, row) => {
+  hubDb.get('SELECT google_scopes FROM apps WHERE id = ?', [resolveHubAppId(clientId)], (err, row) => {
     if (err || !row || !row.google_scopes) {
       return callback([]);
     }
@@ -593,12 +606,33 @@ function isLoopbackHttpOrigin(urlString) {
   }
 }
 
+const EXTRA_HUB_ORIGINS = (process.env.KBS_HUB_ORIGINS || '')
+  .split(',')
+  .map((s) => originOf(s.trim()))
+  .filter(Boolean);
+
+const FIRST_PARTY_CLIENT_ORIGINS = {
+  'kbs-cloud': Array.from(new Set([
+    'https://kbs-cloud.com',
+    'http://kbs-cloud.com',
+    'https://www.kbs-cloud.com',
+    ...EXTRA_HUB_ORIGINS
+  ]))
+};
+
 // Fails closed: any error, missing Hub db, or unregistered client_id means
 // "no known-good origins" rather than silently trusting the request.
 function isTrustedRedirect(clientId, redirectUri, callback) {
   const requestedOrigin = originOf(redirectUri);
-  if (!requestedOrigin || !hubDb) return callback(false);
-  hubDb.get('SELECT dev_url, prod_url FROM apps WHERE id = ?', [clientId], (err, row) => {
+  if (!requestedOrigin) return callback(false);
+
+  const builtInOrigins = FIRST_PARTY_CLIENT_ORIGINS[clientId];
+  if (builtInOrigins) {
+    return callback(builtInOrigins.includes(requestedOrigin) || isLoopbackHttpOrigin(redirectUri));
+  }
+
+  if (!hubDb) return callback(false);
+  hubDb.get('SELECT dev_url, prod_url FROM apps WHERE id = ?', [resolveHubAppId(clientId)], (err, row) => {
     if (err || !row) return callback(false);
     const registered = [row.dev_url, row.prod_url].map(originOf).filter(Boolean);
     if (registered.includes(requestedOrigin)) {
